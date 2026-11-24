@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 set -u
 
-# Wayland (Niri) -> RPi5 (X11 :2) clipboard bridge, working around the TigerVNC XWayland clipboard bug
-exec 3> >(ssh -o BatchMode=yes rpi5 'GDK_BACKEND=x11 DISPLAY=:2 python3 ~/.local/bin/rpi-clip-daemon.py' >/dev/null 2>&1)
-wl-paste --type text --no-newline --watch sh -c 'base64 -w0; echo' >&3 2>/dev/null &
-WL_PID=$!
+# Self-healing Wayland (Niri) -> RPi5 (X11 :2) clipboard bridge (works around TigerVNC XWayland clipboard bug)
+(
+  while true; do
+    wl-paste --type text --no-newline --watch sh -c 'base64 -w0; echo' 2>/dev/null \
+      | ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+          rpi5 'GDK_BACKEND=x11 DISPLAY=:2 python3 ~/.local/bin/rpi-clip-daemon.py' >/dev/null 2>&1
+    sleep 1
+  done
+) &
+BRIDGE_PID=$!
 
 cleanup() {
-  kill "$WL_PID" 2>/dev/null || true
-  exec 3>&- 2>/dev/null || true
+  pkill -P "$BRIDGE_PID" 2>/dev/null || true
+  kill "$BRIDGE_PID" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
