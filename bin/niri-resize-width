@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Clamped column/window width resize for Niri (15%..100% of screen width)
+# Usage: niri-resize-width +5 | -5
+set -euo pipefail
+
+STEP="${1:-+5}"
+MIN_PCT=15
+MAX_PCT=100
+
+out_json="$(niri msg -j focused-output 2>/dev/null)" || exit 0
+win_json="$(niri msg -j focused-window 2>/dev/null)" || exit 0
+
+read -r out_w cur_w is_floating <<< "$(
+    jq -rn --argjson o "$out_json" --argjson w "$win_json" '
+        [($o.logical.width // 0), ($w.layout.tile_size[0] // $w.layout.window_size[0] // 0), ($w.is_floating // false)]
+        | @tsv
+    '
+)"
+
+[ "${out_w:-0}" -gt 0 ] || exit 0
+
+# Uwzględnia zewnętrzne gaps (2 * 8px) żeby 100% odpowiadało dokładnie pełnej szerokości kafelka
+read -r cur_pct target <<< "$(
+    awk -v out_w="$out_w" -v cur_w="$cur_w" -v step="$STEP" -v min_p="$MIN_PCT" -v max_p="$MAX_PCT" 'BEGIN {
+        usable = out_w - 16;
+        if (usable <= 0) usable = out_w;
+        cur_pct = int((cur_w * 100 / usable) + 0.5);
+        target = cur_pct + step;
+        if (target > max_p) target = max_p;
+        if (target < min_p) target = min_p;
+        print cur_pct, target;
+    }'
+)"
+
+# Jeśli już jesteśmy na limicie i kręcimy dalej w tę samą stronę — nic nie rób
+if [ "$cur_pct" -ge "$MAX_PCT" ] && [ "${STEP#?}" != "$STEP" ] && [[ "$STEP" == +* ]]; then
+    exit 0
+fi
+if [ "$cur_pct" -le "$MIN_PCT" ] && [[ "$STEP" == -* ]]; then
+    exit 0
+fi
+
+if [ "$is_floating" = "true" ]; then
+    niri msg action set-window-width "${target}%" >/dev/null
+else
+    niri msg action set-column-width "${target}%" >/dev/null
+fi

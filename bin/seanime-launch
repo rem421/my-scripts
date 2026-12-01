@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# On-demand launcher & stopper for Seanime (no terminal needed)
+set -euo pipefail
+
+URL="http://127.0.0.1:43211"
+ICON="$HOME/.config/Seanime/seanime-logo.png"
+
+notify() {
+    if command -v notify-send >/dev/null 2>&1; then
+        if [ -f "$ICON" ]; then
+            notify-send -a "Seanime" -i "$ICON" "$1" "${2:-}" || true
+        else
+            notify-send -a "Seanime" "$1" "${2:-}" || true
+        fi
+    fi
+}
+
+case "${1:-start}" in
+    stop)
+        if systemctl --user is-active --quiet seanime.service; then
+            systemctl --user stop seanime.service
+            notify "Seanime zatrzymane" "Serwer w tle został wyłączony (0 MB RAM)."
+        else
+            notify "Seanime już nie działa" "Serwer był już wyłączony."
+        fi
+        ;;
+    start)
+        if ! systemctl --user is-active --quiet seanime.service; then
+            systemctl --user start seanime.service
+            # Czekaj maksymalnie 10s aż serwer HTTP wstanie
+            for _ in $(seq 1 40); do
+                if curl -sf -o /dev/null "$URL" 2>/dev/null; then
+                    break
+                fi
+                sleep 0.25
+            done
+        fi
+        xdg-open "$URL" >/dev/null 2>&1 &
+        disown
+        ;;
+    *)
+        echo "Usage: $0 [start|stop]"
+        exit 1
+        ;;
+esac

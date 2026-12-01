@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Stop Seanime
+Comment=Zatrzymaj serwer Seanime działający w tle
+Exec=seanime-launch stop
+Icon=/home/rem/.config/Seanime/seanime-logo.png
+Terminal=false
+Categories=AudioVideo;Utility;
+StartupNotify=false

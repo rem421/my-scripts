@@ -1,10 +1,12 @@
 [Unit]
-# Seanime background server
+# Seanime background server (started on-demand via seanime-launch)
 Description=Seanime Background Service
 After=network.target
 
 [Service]
 Type=simple
+# Keep Go heap lean so Seanime returns RAM after streaming/syncing
+Environment=GOMEMLIMIT=512MiB
 # Execute the seanime binary from the environment
 ExecStart=/usr/bin/env seanime
 # Automatically restart the service if it crashes

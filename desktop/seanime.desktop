@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Seanime
+Comment=Uruchom Seanime w tle i otwórz w przeglądarce
+Exec=seanime-launch start
+Icon=/home/rem/.config/Seanime/seanime-logo.png
+Terminal=false
+Categories=AudioVideo;Video;Network;
+StartupNotify=false
+Actions=stop;
+
+[Desktop Action stop]
+Name=Stop Seanime
+Exec=seanime-launch stop
