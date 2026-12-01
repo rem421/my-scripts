@@ -1,5 +1,5 @@
 [Unit]
-Description=Aktualizacja kolorow UOSC w MPV
+Description=Aktualizacja kolorow Ryoku (MPV UOSC i Obsidian)
 
 [Service]
 Type=oneshot
