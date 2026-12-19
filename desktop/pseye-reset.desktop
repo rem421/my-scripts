@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Reset PS3 Eye Mic
+Comment=Programowy reset USB i audio kamerki Sony PlayStation Eye
+Exec=pseye-reset
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+StartupNotify=false
+Actions=soft;
+
+[Desktop Action soft]
+Name=Soft Reset (tylko PipeWire)
+Exec=pseye-reset --soft

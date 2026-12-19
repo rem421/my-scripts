@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Wrapper for waifu2x-ncnn-vulkan on NixOS:
+# Ryoshot (Studio.qml) hardcodes -m /usr/share/waifu2x-ncnn-vulkan/models-cunet
+# which does not exist on NixOS; waifu2x then writes a solid-black PNG and exits 0.
+# This wrapper rewrites any missing -m model path to the real Nix store share dir.
+set -euo pipefail
+
+SELF_REAL="$(readlink -f "$0")"
+REAL_BIN=""
+
+IFS=':' read -r -a PATH_DIRS <<< "$PATH"
+for dir in "${PATH_DIRS[@]}"; do
+    [ -n "$dir" ] || continue
+    cand="$dir/waifu2x-ncnn-vulkan"
+    [ -x "$cand" ] || continue
+    cand_real="$(readlink -f "$cand")"
+    if [ "$cand_real" != "$SELF_REAL" ]; then
+        REAL_BIN="$cand_real"
+        break
+    fi
+done
+
+if [ -z "$REAL_BIN" ]; then
+    echo "waifu2x-ncnn-vulkan wrapper: real binary not found in PATH" >&2
+    exit 127
+fi
+
+SHARE_DIR="$(dirname "$(dirname "$REAL_BIN")")/share/waifu2x-ncnn-vulkan"
+
+args=()
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-m" ] && [ $# -ge 2 ]; then
+        model_path="$2"
+        if [ ! -d "$model_path" ] && [ -d "$SHARE_DIR/$(basename "$model_path")" ]; then
+            model_path="$SHARE_DIR/$(basename "$model_path")"
+        fi
+        args+=("-m" "$model_path")
+        shift 2
+    else
+        args+=("$1")
+        shift
+    fi
+done
+
+exec "$REAL_BIN" "${args[@]}"

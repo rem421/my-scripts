@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Software reset for Sony PlayStation Eye (1415:2000) USB audio microphone.
+# Equivalent to unplugging and replugging the camera without touching the cable.
+#
+# Usage:
+#   pseye-reset           Full USB reset (usbreset + authorized 0->1) + PipeWire pro-audio recovery
+#   pseye-reset --soft    PipeWire-only card cycle (off -> pro-audio), no root needed
+#   pseye-reset --status  Show current USB, ALSA, and PipeWire state
+set -euo pipefail
+
+VENDOR_ID="1415"
+PRODUCT_ID="2000"
+CARD_REGEX='OmniVision|1415_2000'
+SOURCE_REGEX='alsa_input[.].*(OmniVision|1415_2000)'
+
+notify() {
+    local urgency="${1:-normal}"
+    local title="$2"
+    local body="${3:-}"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u "$urgency" -a "PS3 Eye" -i audio-input-microphone "$title" "$body" || true
+    fi
+}
+
+log() {
+    printf '[pseye-reset] %s\n' "$*"
+}
+
+err() {
+    printf '[pseye-reset] BŁĄD: %s\n' "$*" >&2
+}
+
+find_usb_device() {
+    local dev v p
+    for dev in /sys/bus/usb/devices/*; do
+        [ -f "$dev/idVendor" ] && [ -f "$dev/idProduct" ] || continue
+        v="$(<"$dev/idVendor")"
+        p="$(<"$dev/idProduct")"
+        if [ "$v" = "$VENDOR_ID" ] && [ "$p" = "$PRODUCT_ID" ]; then
+            printf '%s\n' "$dev"
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_usb_devnode() {
+    local dev_dir="$1"
+    local busnum devnum
+    busnum="$(<"$dev_dir/busnum")"
+    devnum="$(<"$dev_dir/devnum")"
+    printf '/dev/bus/usb/%03d/%03d\n' "$((10#$busnum))" "$((10#$devnum))"
+}
+
+find_pw_card() {
+    pactl list cards short 2>/dev/null | awk -v re="$CARD_REGEX" '$2 ~ re { print $2; exit }'
+}
+
+find_pw_source() {
+    pactl list sources short 2>/dev/null | awk -v re="$SOURCE_REGEX" '$2 ~ re { print $2; exit }'
+}
+
+show_status() {
+    local dev_dir="" usb_dev="" card="" src=""
+    if dev_dir="$(find_usb_device)"; then
+        usb_dev="$(get_usb_devnode "$dev_dir")"
+        log "USB:     ZNALEZIONA ($(basename "$dev_dir") -> $usb_dev, authorized=$(cat "$dev_dir/authorized" 2>/dev/null || echo '?'), power=$(cat "$dev_dir/power/control" 2>/dev/null || echo '?'))"
+        if [ -w "$dev_dir/authorized" ] && [ -w "$usb_dev" ]; then
+            log "Uprawn.: BEZHASŁOWY reset dostępny (reguła udev aktywna)"
+        else
+            log "Uprawn.: wymagane sudo/pkexec (odpal 'rebuild', jeśli dodałeś regułę udev)"
+        fi
+    else
+        log "USB:     BRAK urządzenia $VENDOR_ID:$PRODUCT_ID"
+    fi
+
+    card="$(find_pw_card || true)"
+    src="$(find_pw_source || true)"
+    log "Karta:   ${card:-BRAK}"
+    log "Źródło:  ${src:-BRAK}"
+    if [ -n "$src" ]; then
+        local mute vol def
+        mute="$(pactl get-source-mute "$src" 2>/dev/null || echo '?')"
+        vol="$(pactl get-source-volume "$src" 2>/dev/null | head -n1 || echo '?')"
+        def="$(pactl get-default-source 2>/dev/null || echo '?')"
+        log "Mute:    $mute"
+        log "Volume:  $vol"
+        log "Default: $( [ "$def" = "$src" ] && echo "TAK" || echo "NIE (aktualny: $def)" )"
+    fi
+}
+
+restore_pipewire_source() {
+    local card="" src="" i
+
+    log "Czekam na pojawienie się karty w PipeWire..."
+    for i in $(seq 1 32); do
+        card="$(find_pw_card || true)"
+        [ -n "$card" ] && break
+        sleep 0.25
+    done
+
+    if [ -z "$card" ]; then
+        err "Karta PS3 Eye nie pojawiła się w PipeWire w ciągu 8s."
+        notify critical "PS3 Eye — błąd resetu" "Karta audio nie pojawiła się w PipeWire."
+        return 1
+    fi
+
+    log "Ustawiam profil pro-audio na karcie: $card"
+    if ! pactl set-card-profile "$card" pro-audio 2>/dev/null; then
+        # Fallback: pierwszy dostępny profil wejściowy
+        local fallback_profile
+        fallback_profile="$(pactl list cards | awk -v c="$card" '
+            $1 == "Name:" && $2 == c { in_card=1; next }
+            in_card && $1 == "Name:" { exit }
+            in_card && /Profiles:/ { in_prof=1; next }
+            in_card && in_prof && /Active Profile:/ { exit }
+            in_card && in_prof && /input:/ && /available: yes/ { sub(/:$/, "", $1); print $1; exit }
+        ')"
+        if [ -n "$fallback_profile" ]; then
+            log "Fallback profilu: $fallback_profile"
+            pactl set-card-profile "$card" "$fallback_profile" || true
+        fi
+    fi
+
+    for i in $(seq 1 20); do
+        src="$(find_pw_source || true)"
+        [ -n "$src" ] && break
+        sleep 0.25
+    done
+
+    if [ -z "$src" ]; then
+        err "Źródło mikrofonu PS3 Eye nie pojawiło się w PipeWire."
+        notify critical "PS3 Eye — brak źródła audio" "Karta jest wykryta ($card), ale nie utworzyła mikrofonu."
+        return 1
+    fi
+
+    pactl set-source-mute "$src" 0 || true
+    pactl set-default-source "$src" || true
+
+    # Jeśli głośność spadła do 0%, podbij do 100%; w przeciwnym razie zachowaj ustawienie użytkownika
+    local vol_pct
+    vol_pct="$(pactl get-source-volume "$src" 2>/dev/null | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || echo '100')"
+    if [ "${vol_pct:-100}" -eq 0 ]; then
+        pactl set-source-volume "$src" 100% || true
+    fi
+
+    log "Gotowe! Aktywny domyślny mikrofon: $src"
+    notify normal "PS3 Eye zresetowana" "Mikrofon gotowy i ustawiony jako domyślny (pro-audio)."
+}
+
+soft_reset() {
+    local card
+    card="$(find_pw_card || true)"
+    if [ -z "$card" ]; then
+        err "Nie znaleziono karty PS3 Eye w PipeWire. Użyj pełnego resetu (bez --soft)."
+        notify critical "PS3 Eye — brak karty" "Uruchom pełny reset: pseye-reset"
+        exit 1
+    fi
+
+    log "Miękki reset PipeWire: wyłączam profil karty $card..."
+    pactl set-card-profile "$card" off || true
+    sleep 0.4
+    restore_pipewire_source
+}
+
+full_usb_reset() {
+    local dev_dir usb_dev card usbreset_bin=""
+    if ! dev_dir="$(find_usb_device)"; then
+        err "Nie znaleziono kamerki PS3 Eye ($VENDOR_ID:$PRODUCT_ID) na szynie USB."
+        notify critical "PS3 Eye niewidoczna na USB" "System nie widzi urządzenia 1415:2000 — tym razem trzeba przepiąć kabel."
+        exit 1
+    fi
+
+    usb_dev="$(get_usb_devnode "$dev_dir")"
+    usbreset_bin="$(command -v usbreset || true)"
+    log "Znaleziono PS3 Eye: $dev_dir ($usb_dev)"
+
+    # 1. Najpierw czysto zwolnij kartę ALSA w PipeWire, żeby uniknąć crasha (SIGBUS) przy odpięciu USB
+    card="$(find_pw_card || true)"
+    if [ -n "$card" ]; then
+        log "Zwalniam kartę w PipeWire ($card -> off)..."
+        pactl set-card-profile "$card" off || true
+        sleep 0.25
+    fi
+
+    # 2. Reset sprzętowy USB + logiczne odpięcie/wpięcie (authorized 0 -> 1)
+    local reset_cmd='
+        dev_dir="$1"
+        usb_dev="$2"
+        usbreset_bin="$3"
+
+        if [ -n "$usbreset_bin" ] && [ -e "$usb_dev" ]; then
+            "$usbreset_bin" "$usb_dev" >/dev/null 2>&1 || true
+            sleep 0.3
+        fi
+
+        if [ -e "$dev_dir/authorized" ]; then
+            trap '\''[ -e "$dev_dir/authorized" ] && echo 1 > "$dev_dir/authorized" 2>/dev/null || true'\'' EXIT
+            echo 0 > "$dev_dir/authorized"
+            sleep 0.6
+            echo 1 > "$dev_dir/authorized"
+            trap - EXIT
+        fi
+    '
+
+    local need_priv=false
+    if [ ! -w "$dev_dir/authorized" ]; then
+        need_priv=true
+    fi
+    if [ -n "$usbreset_bin" ] && [ -e "$usb_dev" ] && [ ! -w "$usb_dev" ]; then
+        need_priv=true
+    fi
+
+    if ! $need_priv; then
+        log "Resetuję USB bez hasła (udev)..."
+        bash -c "$reset_cmd" _ "$dev_dir" "$usb_dev" "$usbreset_bin"
+    elif [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
+        log "Resetuję USB przez sudo..."
+        sudo bash -c "$reset_cmd" _ "$dev_dir" "$usb_dev" "$usbreset_bin"
+    elif command -v pkexec >/dev/null 2>&1; then
+        log "Resetuję USB przez pkexec..."
+        pkexec bash -c "$reset_cmd" _ "$dev_dir" "$usb_dev" "$usbreset_bin"
+    else
+        err "Brak uprawnień do resetu USB ($dev_dir/authorized). Uruchom w terminalu z sudo albo dodaj regułę udev."
+        notify critical "PS3 Eye — brak uprawnień" "Uruchom pseye-reset w terminalu lub przebuduj NixOS (rebuild)."
+        exit 1
+    fi
+
+    # 3. Poczekaj na ponowne wykrycie przez ALSA/PipeWire i przywróć pro-audio
+    sleep 0.5
+    restore_pipewire_source
+}
+
+case "${1:-}" in
+    --soft|-s)
+        soft_reset
+        ;;
+    --status)
+        show_status
+        ;;
+    -h|--help)
+        sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+        ;;
+    "")
+        full_usb_reset
+        ;;
+    *)
+        err "Nieznana opcja: $1 (użyj --help)"
+        exit 1
+        ;;
+esac
