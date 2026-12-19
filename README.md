@@ -17,24 +17,66 @@ Część 3-repozytoriowego setupu: **[`rem-nixos`](https://github.com/rem421/rem
 
 ## Architektura modułowa (`install.d/`)
 
-Każdy program / narzędzie ma własny, niezależny skrypt instalacyjny w `install.d/`, a główny `./install.sh` automatycznie je wykrywa i uruchamia w kolejności:
+Każdy program / narzędzie ma własny, niezależny skrypt instalacyjny w `install.d/`, a główny `./install.sh` automatycznie je wykrywa i uruchamia w kolejności (diagram aktualizowany automatycznie przez `update-repo-mermaid` oraz GitHub Actions):
 
-```text
-~/my-scripts/
-├── install.sh                 # Główny orkiestrator (--dry-run, --list, --only, --skip)
-├── lib/common.sh              # Wspólne helpery (link_bin, install_desktop, install_systemd_user)
-├── install.d/                 # Osobne instalatory per program
-│   ├── 10-mpv.sh              # mpv-anime-build (~/.config/mpv)
-│   ├── 20-ryoku-colors.sh     # update-colors.sh + mpv-colors.{path,service}
-│   ├── 30-seanime.sh          # seanime-launch + launchery + seanime.service (on-demand)
-│   ├── 40-niri.sh             # niri-resize-width
-│   ├── 50-rpi.sh              # rpivnc
-│   ├── 60-waifu2x.sh          # wrapper waifu2x-ncnn-vulkan (ścieżki modeli NixOS)
-│   └── 70-pseye.sh            # pseye-reset + launcher .desktop
-├── bin/                       # Skrypty CLI (symlinkowane do ~/.local/bin/)
-├── desktop/                   # Launchery .desktop (-> ~/.local/share/applications/)
-└── systemd/                   # Usługi systemd --user (-> ~/.config/systemd/user/)
+<!-- MERMAID:STRUCTURE:START -->
+```mermaid
+flowchart LR
+  inst["install.sh (orchestrator)"]
+  lib["lib/common.sh"]
+  inst --> lib
+  subgraph modules["install.d/ (per program)"]
+    mod_10_mpv["10-mpv.sh"]
+    mod_20_ryoku_colors["20-ryoku-colors.sh"]
+    mod_30_seanime["30-seanime.sh"]
+    mod_40_niri["40-niri.sh"]
+    mod_50_rpi["50-rpi.sh"]
+    mod_60_waifu2x["60-waifu2x.sh"]
+    mod_70_pseye["70-pseye.sh"]
+    mod_80_repo_mermaid["80-repo-mermaid.sh"]
+  end
+  subgraph bins["bin/ (-> ~/.local/bin)"]
+    bin_niri_resize_width["niri-resize-width"]
+    bin_pseye_reset["pseye-reset"]
+    bin_rpivnc["rpivnc"]
+    bin_seanime_launch["seanime-launch"]
+    bin_update_colors_sh["update-colors.sh"]
+    bin_update_repo_mermaid["update-repo-mermaid"]
+    bin_waifu2x_ncnn_vulkan["waifu2x-ncnn-vulkan"]
+  end
+  subgraph desktops["desktop/ (-> applications)"]
+    desk_pseye_reset_desktop["pseye-reset.desktop"]
+    desk_seanime_stop_desktop["seanime-stop.desktop"]
+    desk_seanime_desktop["seanime.desktop"]
+  end
+  subgraph units["systemd/ (-> systemd --user)"]
+    unit_mpv_colors_path["mpv-colors.path"]
+    unit_mpv_colors_service["mpv-colors.service"]
+    unit_seanime_service["seanime.service"]
+  end
+  inst --> mod_10_mpv
+  inst --> mod_20_ryoku_colors
+  mod_20_ryoku_colors --> bin_update_colors_sh
+  mod_20_ryoku_colors --> unit_mpv_colors_path
+  mod_20_ryoku_colors --> unit_mpv_colors_service
+  inst --> mod_30_seanime
+  mod_30_seanime --> bin_seanime_launch
+  mod_30_seanime --> desk_seanime_desktop
+  mod_30_seanime --> desk_seanime_stop_desktop
+  mod_30_seanime --> unit_seanime_service
+  inst --> mod_40_niri
+  mod_40_niri --> bin_niri_resize_width
+  inst --> mod_50_rpi
+  mod_50_rpi --> bin_rpivnc
+  inst --> mod_60_waifu2x
+  mod_60_waifu2x --> bin_waifu2x_ncnn_vulkan
+  inst --> mod_70_pseye
+  mod_70_pseye --> bin_pseye_reset
+  mod_70_pseye --> desk_pseye_reset_desktop
+  inst --> mod_80_repo_mermaid
+  mod_80_repo_mermaid --> bin_update_repo_mermaid
 ```
+<!-- MERMAID:STRUCTURE:END -->
 
 ## Zawartość repozytorium
 
@@ -48,6 +90,7 @@ Każdy program / narzędzie ma własny, niezależny skrypt instalacyjny w `insta
 | **`rpivnc`** | Szybka sesja TigerVNC do `rpi5:5902` z dwukierunkowym, samonaprawiającym się mostkiem schowka Wayland (Niri) ↔ X11 na Raspberry Pi 5. | Uruchamiany z terminala jako `rpivnc`. |
 | **`waifu2x-ncnn-vulkan`** | Wrapper pod NixOS poprawiający hardcodowaną przez Ryoshot ścieżkę modeli `-m /usr/share/waifu2x-ncnn-vulkan/...` na właściwy katalog w `/nix/store`. | Automatycznie przesłania binarkę w `PATH` dzięki `~/.local/bin`. |
 | **`pseye-reset`** | Programowy reset USB (`usbreset` + `authorized 0->1`) i przywrócenie profilu `pro-audio` w PipeWire dla mikrofonu **Sony PlayStation Eye** (`1415:2000`). | Z terminala (`pseye-reset`, `--soft`, `--status`) lub z launchera **Reset PS3 Eye Mic**. |
+| **`update-repo-mermaid`** | Generuje aktualny diagram struktury Mermaid w `README.md` dla `my-scripts`, `dotfiles`, `rem-nixos` (albo dowolnego repo). | Uruchamiany ręcznie (`update-repo-mermaid --all`), przez skille przed commitem oraz przez GitHub Actions. |
 
 ### Usługi `systemd --user` (`systemd/` → `~/.config/systemd/user/`)
 

@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Generate and update a Mermaid repository structure diagram inside README.md.
+
+Supports specialized diagrams for the 3-repo NixOS setup (my-scripts, dotfiles,
+rem-nixos) plus a clean generic fallback for any other repository.
+
+Usage:
+  update-repo-mermaid                   Update README.md in current directory
+  update-repo-mermaid /path/to/repo     Update README.md in given repo path
+  update-repo-mermaid --all             Update ~/my-scripts, ~/dotfiles, /etc/nixos
+  update-repo-mermaid --print [path]    Print Mermaid block to stdout without editing
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+START_MARKER = "<!-- MERMAID:STRUCTURE:START -->"
+END_MARKER = "<!-- MERMAID:STRUCTURE:END -->"
+
+IGNORED_DIRS = {
+    ".git",
+    ".github",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "result",
+}
+
+
+def node_id(prefix: str, name: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+    return f"{prefix}_{clean}"
+
+
+def q(label: str) -> str:
+    return '"' + label.replace('"', "'") + '"'
+
+
+def detect_repo_kind(repo: Path) -> str:
+    if (repo / "install.d").is_dir() and (repo / "bin").is_dir():
+        return "my-scripts"
+    if (repo / "install.d").is_dir() and (repo / "sync.d").is_dir():
+        return "dotfiles"
+    if (repo / "flake.nix").is_file() and (repo / "modules").is_dir():
+        return "nixos"
+    return "generic"
+
+
+def build_my_scripts_mermaid(repo: Path) -> str:
+    lines = ["```mermaid", "flowchart LR"]
+    lines.append(f'  inst[{q("install.sh (orchestrator)")}]')
+    if (repo / "lib" / "common.sh").is_file():
+        lines.append(f'  lib[{q("lib/common.sh")}]')
+        lines.append("  inst --> lib")
+
+    modules = sorted((repo / "install.d").glob("*.sh"))
+    bins = sorted(p.name for p in (repo / "bin").iterdir() if p.is_file()) if (repo / "bin").is_dir() else []
+    desktops = sorted(p.name for p in (repo / "desktop").glob("*.desktop")) if (repo / "desktop").is_dir() else []
+    units = sorted(p.name for p in (repo / "systemd").iterdir() if p.is_file()) if (repo / "systemd").is_dir() else []
+
+    if modules:
+        lines.append(f'  subgraph modules[{q("install.d/ (per program)")}]')
+        for mod in modules:
+            lines.append(f"    {node_id('mod', mod.stem)}[{q(mod.name)}]")
+        lines.append("  end")
+
+    if bins:
+        lines.append(f'  subgraph bins[{q("bin/ (-> ~/.local/bin)")}]')
+        for b in bins:
+            lines.append(f"    {node_id('bin', b)}[{q(b)}]")
+        lines.append("  end")
+
+    if desktops:
+        lines.append(f'  subgraph desktops[{q("desktop/ (-> applications)")}]')
+        for d in desktops:
+            lines.append(f"    {node_id('desk', d)}[{q(d)}]")
+        lines.append("  end")
+
+    if units:
+        lines.append(f'  subgraph units[{q("systemd/ (-> systemd --user)")}]')
+        for u in units:
+            lines.append(f"    {node_id('unit', u)}[{q(u)}]")
+        lines.append("  end")
+
+    bin_set = set(bins)
+    desk_set = set(desktops)
+    unit_set = set(units)
+
+    for mod in modules:
+        mid = node_id("mod", mod.stem)
+        lines.append(f"  inst --> {mid}")
+        text = mod.read_text(encoding="utf-8", errors="ignore")
+        for target in re.findall(r'link_bin\s+"([^"]+)"', text):
+            if target in bin_set:
+                lines.append(f"  {mid} --> {node_id('bin', target)}")
+        for target in re.findall(r'install_desktop\s+"([^"]+)"', text):
+            if target in desk_set:
+                lines.append(f"  {mid} --> {node_id('desk', target)}")
+        for target in re.findall(r'install_systemd_user\s+"([^"]+)"', text):
+            if target in unit_set:
+                lines.append(f"  {mid} --> {node_id('unit', target)}")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def build_dotfiles_mermaid(repo: Path) -> str:
+    lines = ["```mermaid", "flowchart LR"]
+    lines.append(f'  inst[{q("install.sh (restore)")}]')
+    lines.append(f'  sync[{q("sync.sh (backup)")}]')
+    if (repo / "lib" / "common.sh").is_file():
+        lines.append(f'  lib[{q("lib/common.sh")}]')
+        lines.append("  inst --> lib")
+        lines.append("  sync --> lib")
+
+    install_mods = sorted((repo / "install.d").glob("*.sh"))
+    sync_mods = sorted((repo / "sync.d").glob("*.sh"))
+    sync_names = {m.stem for m in sync_mods}
+
+    if install_mods:
+        lines.append(f'  subgraph mod_grp[{q("install.d/ & sync.d/ (per program)")}]')
+        for mod in install_mods:
+            short = re.sub(r"^\d+-", "", mod.stem)
+            label = f"{mod.name}" + (" [R+S]" if mod.stem in sync_names else " [R]")
+            lines.append(f"    {node_id('mod', short)}[{q(label)}]")
+        lines.append("  end")
+
+    # Detect actual config targets referenced by install.d scripts
+    target_nodes: dict[str, str] = {}
+    edges: list[tuple[str, str]] = []
+    has_my_scripts_edge = False
+
+    for mod in install_mods:
+        short = re.sub(r"^\d+-", "", mod.stem)
+        mid = node_id("mod", short)
+        lines.append(f"  inst --> {mid}")
+        if mod.stem in sync_names:
+            lines.append(f"  sync --> {mid}")
+
+        text = mod.read_text(encoding="utf-8", errors="ignore")
+        if "my-scripts" in text and short == "my-scripts":
+            has_my_scripts_edge = True
+            continue
+
+        refs = set(re.findall(r'\$DOTFILES_DIR/([a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)?)', text))
+        grouped: set[str] = set()
+        for r in refs:
+            parts = r.split("/")
+            if parts[0] == "apps" and len(parts) > 1:
+                grouped.add(f"apps/{parts[1]}")
+            else:
+                grouped.add(parts[0])
+        for g in sorted(grouped):
+            tid = node_id("cfg", g)
+            p = repo / g
+            if p.is_dir():
+                children = sorted(
+                    c.name for c in p.iterdir()
+                    if not c.name.startswith(".") and c.name not in IGNORED_DIRS
+                )
+                if children and len(children) <= 5:
+                    target_nodes[tid] = f"{g}/ ({', '.join(children)})"
+                else:
+                    target_nodes[tid] = f"{g}/"
+            else:
+                target_nodes[tid] = g
+            edges.append((mid, tid))
+
+    if target_nodes:
+        lines.append(f'  subgraph cfg_grp[{q("Config directories")}]')
+        for tid in sorted(target_nodes):
+            lines.append(f"    {tid}[{q(target_nodes[tid])}]")
+        lines.append("  end")
+
+    if has_my_scripts_edge:
+        lines.append(f'  ext_ms[{q("rem421/my-scripts (install.sh)")}]')
+        edges.append((node_id("mod", "my-scripts"), "ext_ms"))
+
+    for src, dst in edges:
+        lines.append(f"  {src} --> {dst}")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def build_nixos_mermaid(repo: Path) -> str:
+    lines = ["```mermaid", "flowchart LR"]
+    lines.append(f'  flake[{q("flake.nix + flake.lock")}]')
+    lines.append(f'  cfg[{q("configuration.nix")}]')
+    lines.append(f'  hw[{q("hardware-configuration.nix")}]')
+    lines.append("  flake --> cfg")
+    lines.append("  cfg --> hw")
+
+    mods = sorted((repo / "modules").glob("*.nix"))
+    if mods:
+        lines.append(f'  subgraph mods[{q("modules/ (declarative NixOS)")}]')
+        for m in mods:
+            lines.append(f"    {node_id('nix', m.stem)}[{q(m.name)}]")
+        lines.append("  end")
+        cfg_text = (repo / "configuration.nix").read_text(encoding="utf-8", errors="ignore") if (repo / "configuration.nix").is_file() else ""
+        flake_text = (repo / "flake.nix").read_text(encoding="utf-8", errors="ignore")
+        for m in mods:
+            nid = node_id("nix", m.stem)
+            if m.name in cfg_text:
+                lines.append(f"  cfg --> {nid}")
+            elif m.name in flake_text:
+                lines.append(f"  flake --> {nid}")
+            else:
+                lines.append(f"  cfg -.-> {nid}")
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def build_generic_mermaid(repo: Path) -> str:
+    lines = ["```mermaid", "flowchart LR"]
+    root_name = repo.name or "repo"
+    lines.append(f"  root[{q(root_name)}]")
+    entries = sorted(
+        (p for p in repo.iterdir() if p.name not in IGNORED_DIRS and not p.name.startswith(".")),
+        key=lambda p: (not p.is_dir(), p.name),
+    )
+    for p in entries[:25]:
+        eid = node_id("item", p.name)
+        label = f"{p.name}/" if p.is_dir() else p.name
+        lines.append(f"  {eid}[{q(label)}]")
+        lines.append(f"  root --> {eid}")
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def generate_mermaid(repo: Path) -> str:
+    kind = detect_repo_kind(repo)
+    if kind == "my-scripts":
+        return build_my_scripts_mermaid(repo)
+    if kind == "dotfiles":
+        return build_dotfiles_mermaid(repo)
+    if kind == "nixos":
+        return build_nixos_mermaid(repo)
+    return build_generic_mermaid(repo)
+
+
+def update_readme(repo: Path, print_only: bool = False) -> bool:
+    mermaid_block = generate_mermaid(repo)
+    if print_only:
+        print(mermaid_block)
+        return False
+
+    readme = repo / "README.md"
+    replacement = f"{START_MARKER}\n{mermaid_block}\n{END_MARKER}"
+
+    if readme.is_file():
+        content = readme.read_text(encoding="utf-8")
+        pattern = re.compile(
+            re.escape(START_MARKER) + r".*?" + re.escape(END_MARKER),
+            re.DOTALL,
+        )
+        if pattern.search(content):
+            new_content = pattern.sub(replacement, content, count=1)
+        else:
+            section = f"\n\n## Struktura repozytorium\n\n{replacement}\n"
+            new_content = content.rstrip() + section
+    else:
+        new_content = f"# {repo.name}\n\n## Struktura repozytorium\n\n{replacement}\n"
+
+    if readme.is_file() and new_content == readme.read_text(encoding="utf-8"):
+        print(f"[OK]   {readme}: Mermaid już aktualny.")
+        return False
+
+    readme.write_text(new_content, encoding="utf-8")
+    print(f"[SYNC] {readme}: zaktualizowano diagram Mermaid.")
+    return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Update Mermaid repository structure diagram in README.md."
+    )
+    parser.add_argument("path", nargs="?", default=".", help="Path to repository (default: .)")
+    parser.add_argument("--all", action="store_true", help="Update ~/my-scripts, ~/dotfiles, and /etc/nixos")
+    parser.add_argument("--print", dest="print_only", action="store_true", help="Print Mermaid to stdout only")
+    args = parser.parse_args()
+
+    if args.all:
+        home = Path.home()
+        targets = [home / "my-scripts", home / "dotfiles", Path("/etc/nixos")]
+        for t in targets:
+            if t.is_dir():
+                update_readme(t.resolve(), print_only=args.print_only)
+        return 0
+
+    repo = Path(args.path).expanduser().resolve()
+    if not repo.is_dir():
+        print(f"[ERROR] Katalog nie istnieje: {repo}", file=sys.stderr)
+        return 1
+    update_readme(repo, print_only=args.print_only)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
