@@ -23,10 +23,12 @@ fi
 #    żeby mysz 1000 Hz nie zalewała kolejki Vulkan przy przesuwaniu po timelinie.
 THUMBFAST_CONF="$MPV_DIR/script-opts/thumbfast.conf"
 THUMBFAST_LUA="$MPV_DIR/scripts/thumbfast.lua"
+UOSC_CURSOR_LUA="$MPV_DIR/scripts/uosc/lib/cursor.lua"
 
 if [ "$DRY_RUN" = "true" ]; then
     printf '[DRY-RUN] optimize %s (/dev/shm, 220x220, scale_factor=1.5)\n' "$THUMBFAST_CONF"
     printf '[DRY-RUN] patch %s (30 Hz overlay-add reposition throttle)\n' "$THUMBFAST_LUA"
+    printf '[DRY-RUN] patch %s (disable 24fps fake overlay-add software pointer)\n' "$UOSC_CURSOR_LUA"
 else
     if [ -f "$THUMBFAST_CONF" ]; then
         log "[mpv] Optymalizacja script-opts/thumbfast.conf (/dev/shm, 220x220, scale_factor=1.5)..."
@@ -149,6 +151,35 @@ text = text.replace(old_thumb_block, new_thumb_block, 1)
 
 path.write_text(text.replace("\n", nl), encoding="utf-8")
 print(f"[OK]   Nałożono patch throttle overlay-add na {path}.")
+PY
+    fi
+
+    if [ -f "$UOSC_CURSOR_LUA" ]; then
+        log "[mpv] Wyłączanie fałszywego kursora overlay-add w scripts/uosc/lib/cursor.lua..."
+        python3 - "$UOSC_CURSOR_LUA" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+raw = path.read_text(encoding="utf-8")
+MARKER = "-- rem-nixos: keep native Wayland cursor"
+
+if MARKER in raw:
+    print("[OK]   uosc/lib/cursor.lua już używa natywnego kursora systemowego.")
+    sys.exit(0)
+
+needle = "cursor:load_system_pointer()"
+if needle not in raw:
+    print(f"[WARN] Nie znaleziono '{needle}' w {path} — pomijam patch.", file=sys.stderr)
+    sys.exit(0)
+
+patched = raw.replace(
+    needle,
+    f"{MARKER} (avoid 24fps overlay-add software pointer lag)\n-- {needle}",
+    1,
+)
+path.write_text(patched, encoding="utf-8")
+print(f"[OK]   Wyłączono fałszywy kursor overlay-add w {path}.")
 PY
     fi
 fi
