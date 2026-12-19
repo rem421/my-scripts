@@ -3,7 +3,9 @@ set -euo pipefail
 
 FASTFETCH_JSON="$HOME/.config/fastfetch/ryoku-colors.json"
 RYOKU_COLORS_JSON="$HOME/.cache/ryoku/colors.json"
+RYOKU_SHELL_JSON="$HOME/.config/ryoku/shell.json"
 MPV_CONFIG_FILE="$HOME/.config/mpv/script-opts/uosc.conf"
+MPV_MAIN_CONF="$HOME/.config/mpv/mpv.conf"
 OBSIDIAN_CONFIG="$HOME/.config/obsidian/obsidian.json"
 OBSIDIAN_SNIPPET_NAME="ryoku-colors"
 
@@ -40,24 +42,36 @@ hex_to_hsl() {
 }
 
 sync_mpv() {
-    if [ ! -f "$FASTFETCH_JSON" ]; then
-        echo "Ostrzeżenie: Nie znaleziono pliku z kolorami Ryoku ($FASTFETCH_JSON) — pomijam MPV."
-        return 0
-    fi
     if [ ! -d "$(dirname "$MPV_CONFIG_FILE")" ]; then
         echo "Ostrzeżenie: Brak katalogu konfiguracji MPV — pomijam MPV."
         return 0
     fi
 
-    local fg fg_text bg bg_text success error new_colors
-    fg=$(rgb_to_hex "$(jq -r '.keys' "$FASTFETCH_JSON")")
-    fg_text=$(rgb_to_hex "$(jq -r '.title' "$FASTFETCH_JSON")")
-    bg=$(rgb_to_hex "$(jq -r '.rule' "$FASTFETCH_JSON")")
-    bg_text=$(rgb_to_hex "$(jq -r '.muted' "$FASTFETCH_JSON")")
-    success=$(rgb_to_hex "$(jq -r '.percent.green' "$FASTFETCH_JSON")")
-    error=$(rgb_to_hex "$(jq -r '.percent.red' "$FASTFETCH_JSON")")
-
-    new_colors="color=foreground=$fg,foreground_text=$fg_text,background=$bg,background_text=$bg_text,curtain=$bg,success=$success,error=$error"
+    local fg fg_text bg bg_text border curtain success error match_col new_colors
+    if [ -f "$RYOKU_COLORS_JSON" ]; then
+        # Pełna paleta Material You z Ryoku (1:1 z Kitty, Obsidianem i paskiem Ryoku)
+        fg=$(jq -r '.primary // "#d9b9ff"' "$RYOKU_COLORS_JSON" | tr -d '#')
+        fg_text=$(jq -r '.onPrimary // .surface // "#16121b"' "$RYOKU_COLORS_JSON" | tr -d '#')
+        bg=$(jq -r '.surface // .background // "#16121b"' "$RYOKU_COLORS_JSON" | tr -d '#')
+        bg_text=$(jq -r '.onSurface // .foreground // "#e9dfed"' "$RYOKU_COLORS_JSON" | tr -d '#')
+        border=$(jq -r '.outlineVariant // .surfaceVariant // "#4c4354"' "$RYOKU_COLORS_JSON" | tr -d '#')
+        curtain=$(jq -r '.surfaceContainerLowest // .surface // "#110c16"' "$RYOKU_COLORS_JSON" | tr -d '#')
+        success=$(jq -r '.tertiary // .primary // "#ffb77c"' "$RYOKU_COLORS_JSON" | tr -d '#')
+        error=$(jq -r '.error // "#ffb4ab"' "$RYOKU_COLORS_JSON" | tr -d '#')
+        match_col="$success"
+        new_colors="color=foreground=$fg,foreground_text=$fg_text,background=$bg,background_text=$bg_text,window_border=$border,curtain=$curtain,success=$success,error=$error,match=$match_col,heatmap=$fg"
+    elif [ -f "$FASTFETCH_JSON" ]; then
+        fg=$(rgb_to_hex "$(jq -r '.keys' "$FASTFETCH_JSON")")
+        fg_text="16121b"
+        bg=$(rgb_to_hex "$(jq -r '.rule' "$FASTFETCH_JSON")")
+        bg_text=$(rgb_to_hex "$(jq -r '.title' "$FASTFETCH_JSON")")
+        success=$(rgb_to_hex "$(jq -r '.percent.green' "$FASTFETCH_JSON")")
+        error=$(rgb_to_hex "$(jq -r '.percent.red' "$FASTFETCH_JSON")")
+        new_colors="color=foreground=$fg,foreground_text=$fg_text,background=$bg,background_text=$bg_text,curtain=$bg,success=$success,error=$error"
+    else
+        echo "Ostrzeżenie: Nie znaleziono plików z kolorami Ryoku — pomijam MPV."
+        return 0
+    fi
 
     if [ -f "$MPV_CONFIG_FILE" ] && grep -q "^color=" "$MPV_CONFIG_FILE"; then
         sed -i "s/^color=.*/$new_colors/" "$MPV_CONFIG_FILE"
@@ -65,7 +79,58 @@ sync_mpv() {
         echo "$new_colors" >> "$MPV_CONFIG_FILE"
     fi
 
-    echo "Sukces! Kolory UOSC (MPV) zsynchronizowane z obecnym motywem Ryoku."
+    # Synchronizuj czcionkę UI MPV (uosc + OSD) z aktywną czcionką Ryoku
+    local ryoku_font=""
+    if [ -f "$RYOKU_SHELL_JSON" ] && [ -f "$MPV_MAIN_CONF" ]; then
+        ryoku_font=$(jq -r '.fontFamily // empty' "$RYOKU_SHELL_JSON" 2>/dev/null || true)
+        if [ -n "$ryoku_font" ]; then
+            if grep -q "^osd-font=" "$MPV_MAIN_CONF"; then
+                sed -i "s|^osd-font=.*|osd-font=\"$ryoku_font\"|" "$MPV_MAIN_CONF"
+            else
+                echo "osd-font=\"$ryoku_font\"" >> "$MPV_MAIN_CONF"
+            fi
+        fi
+    fi
+
+    # Live-reload kolorów i czcionki we wszystkich aktualnie otwartych oknach MPV przez IPC
+    local color_val="${new_colors#color=}"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$color_val" "$ryoku_font" <<'PY' || true
+import glob, json, os, socket, sys
+
+color_val, ryoku_font = sys.argv[1], sys.argv[2]
+candidates = glob.glob("/tmp/mpvSockets/*") + glob.glob("/tmp/mpv_socket_*") + ["/tmp/mpvsocket"]
+seen = set()
+reloaded = 0
+
+for path in candidates:
+    real = os.path.realpath(path)
+    if real in seen or not os.path.exists(real):
+        continue
+    seen.add(real)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.25)
+    try:
+        s.connect(real)
+        cmds = [
+            {"command": ["change-list", "script-opts", "append", f"uosc-color={color_val}"]},
+        ]
+        if ryoku_font:
+            cmds.append({"command": ["set_property", "osd-font", ryoku_font]})
+        payload = "".join(json.dumps(c) + "\n" for c in cmds).encode("utf-8")
+        s.sendall(payload)
+        reloaded += 1
+    except OSError:
+        pass
+    finally:
+        s.close()
+
+if reloaded:
+    print(f"Live-reload kolorów wysłany do otwartych okien MPV: {reloaded}.")
+PY
+    fi
+
+    echo "Sukces! Kolory i czcionka UOSC (MPV) zsynchronizowane z obecnym motywem Ryoku."
 }
 
 sync_obsidian() {
