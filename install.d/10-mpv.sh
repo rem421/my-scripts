@@ -157,26 +157,34 @@ PY
     if [ -f "$UOSC_CURSOR_LUA" ]; then
         log "[mpv] Wyłączanie fałszywego kursora overlay-add w scripts/uosc/lib/cursor.lua..."
         python3 - "$UOSC_CURSOR_LUA" <<'PY'
-import sys
+import re, sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
 raw = path.read_text(encoding="utf-8")
 MARKER = "-- rem-nixos: keep native Wayland cursor"
 
+# Napraw ewentualny błędny wcześniejszy patch na linii `function cursor:load_system_pointer()`
+bad_pattern = re.compile(
+    r"function\s+-- rem-nixos: keep native Wayland cursor[^\n]*\n--\s*cursor:load_system_pointer\(\)"
+)
+if bad_pattern.search(raw):
+    raw = bad_pattern.sub("function cursor:load_system_pointer()", raw, count=1)
+
 if MARKER in raw:
+    path.write_text(raw, encoding="utf-8")
     print("[OK]   uosc/lib/cursor.lua już używa natywnego kursora systemowego.")
     sys.exit(0)
 
-needle = "cursor:load_system_pointer()"
-if needle not in raw:
-    print(f"[WARN] Nie znaleziono '{needle}' w {path} — pomijam patch.", file=sys.stderr)
+call_pattern = re.compile(r"(?m)^cursor:load_system_pointer\(\)\s*$")
+if not call_pattern.search(raw):
+    print(f"[WARN] Nie znaleziono wywołania cursor:load_system_pointer() w {path} — pomijam patch.", file=sys.stderr)
     sys.exit(0)
 
-patched = raw.replace(
-    needle,
-    f"{MARKER} (avoid 24fps overlay-add software pointer lag)\n-- {needle}",
-    1,
+patched = call_pattern.sub(
+    f"{MARKER} (avoid 24fps overlay-add software pointer lag)\n-- cursor:load_system_pointer()",
+    raw,
+    count=1,
 )
 path.write_text(patched, encoding="utf-8")
 print(f"[OK]   Wyłączono fałszywy kursor overlay-add w {path}.")
